@@ -1,0 +1,14 @@
+version: 0.0
+os: linux
+files:
+  - source: login-service.jar
+    destination: /opt/login-service
+hooks:
+  ApplicationStop:
+    - location: scripts/stop.sh
+      timeout: 60
+      runas: root
+  ApplicationStart:
+    - location: scripts/start.sh
+      timeout: 120
+      runas: root

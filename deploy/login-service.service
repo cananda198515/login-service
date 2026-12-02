@@ -1,0 +1,16 @@
+[Unit]
+Description=Login service
+After=network.target
+
+[Service]
+Type=simple
+User=loginservice
+Group=loginservice
+WorkingDirectory=/opt/login-service
+ExecStart=/usr/bin/java -jar /opt/login-service/login-service.jar
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

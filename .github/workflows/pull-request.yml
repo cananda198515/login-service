@@ -1,0 +1,82 @@
+name: Pull request
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Unit tests
+        run: mvn -B test
+
+  review:
+    name: Request reviews
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Request Copilot, then human reviewers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEWERS: ${{ vars.REVIEWERS }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          request_reviewer() {
+            local login="$1"
+            local payload
+            payload=$(jq -n --arg login "$login" '{reviewers: [$login]}')
+            if gh api --method POST "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" --input - <<<"$payload"; then
+              return 0
+            fi
+            if gh api "repos/${REPO}/pulls/${PR_NUMBER}/requested_reviewers" --jq '.users[].login' | grep -Fxq "$login"; then
+              echo "${login} is already a requested reviewer"
+              return 0
+            fi
+            echo "Could not request a review from ${login}" >&2
+            return 1
+          }
+
+          request_reviewer "copilot-pull-request-reviewer[bot]"
+
+          if [ -z "${REVIEWERS}" ]; then
+            echo "Repository variable REVIEWERS is empty. Set it to a comma-separated list of GitHub usernames." >&2
+            exit 1
+          fi
+
+          IFS=',' read -ra reviewers <<< "${REVIEWERS}"
+          for reviewer in "${reviewers[@]}"; do
+            reviewer=$(printf '%s' "$reviewer" | xargs)
+            if [ -n "$reviewer" ]; then
+              request_reviewer "$reviewer"
+            fi
+          done
+
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$(printf '%s\n' \
+            '## CI report' \
+            '' \
+            '- Build: passed' \
+            '- Unit tests: passed (`LoginServiceTest`, `LoginControllerTest`)' \
+            '- Copilot code review: requested' \
+            '' \
+            'Copilot posts the first review. Copilot cannot approve this pull request, and its review does not merge it.' \
+            '' \
+            'A human reviewer must read Copilot'"'"'s comments, or add their own, and submit an approving review before this pull request can merge.' \
+          )"

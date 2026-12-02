@@ -1,0 +1,100 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Require human approval
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Require a human approving review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          pr=$(gh api "repos/${REPO}/commits/${SHA}/pulls" --jq '.[0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "No pull request is associated with ${SHA}. Direct pushes are not deployed." >&2
+            exit 1
+          fi
+          count=$(gh api --paginate "repos/${REPO}/pulls/${pr}/reviews" \
+            --jq '.[] | select(.state=="APPROVED" and .user.login != "copilot-pull-request-reviewer[bot]") | .id' \
+            | wc -l)
+          if [ "$count" -lt 1 ]; then
+            echo "Pull request #${pr} has no human approval. Copilot reviews do not count." >&2
+            exit 1
+          fi
+          echo "Pull request #${pr} has ${count} human approval(s)."
+
+  verify:
+    name: Unit and integration tests
+    needs: gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Verify
+        run: mvn -B verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: login-service-jar
+          path: target/login-service-*.jar
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy to EC2
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: login-service-jar
+          path: target
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Publish the bundle and deploy
+        env:
+          DEPLOY_S3_BUCKET: ${{ vars.DEPLOY_S3_BUCKET }}
+          CODEDEPLOY_APPLICATION: ${{ vars.CODEDEPLOY_APPLICATION }}
+          CODEDEPLOY_DEPLOYMENT_GROUP: ${{ vars.CODEDEPLOY_DEPLOYMENT_GROUP }}
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          cp target/login-service-*.jar "${stage}/login-service.jar"
+          cp appspec.yml "${stage}/appspec.yml"
+          cp -r scripts deploy "${stage}/"
+          chmod +x "${stage}/scripts/"*.sh
+          (cd "${stage}" && zip -r "${GITHUB_WORKSPACE}/deploy-bundle.zip" .)
+          key="login-service/${GITHUB_SHA}/deploy-bundle.zip"
+          aws s3 cp deploy-bundle.zip "s3://${DEPLOY_S3_BUCKET}/${key}"
+          deployment_id=$(aws deploy create-deployment \
+            --application-name "${CODEDEPLOY_APPLICATION}" \
+            --deployment-group-name "${CODEDEPLOY_DEPLOYMENT_GROUP}" \
+            --s3-location "bucket=${DEPLOY_S3_BUCKET},key=${key},bundleType=zip" \
+            --query deploymentId --output text)
+          echo "Waiting for CodeDeploy deployment ${deployment_id}"
+          aws deploy wait deployment-successful --deployment-id "${deployment_id}"
